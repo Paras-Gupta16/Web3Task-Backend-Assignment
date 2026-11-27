@@ -38,7 +38,7 @@ class DeliveryPersistenceRestartTest {
         } catch (Exception ex) {
             throw new IllegalStateException("Could not start the in-memory MongoDB test server", ex);
         }
-        registry.add("spring.data.mongodb.uri", () -> mongoUri);
+        registry.add("spring.mongodb.uri", () -> mongoUri);
     }
 
     @AfterAll
@@ -58,10 +58,7 @@ class DeliveryPersistenceRestartTest {
 
         try (ConfigurableApplicationContext restarted = new SpringApplicationBuilder(BackendInternApplication.class)
                 .web(WebApplicationType.NONE)
-                .properties(
-                        "spring.data.mongodb.uri=" + mongoUri,
-                        "spring.main.banner-mode=off")
-                .run()) {
+                .run("--spring.mongodb.uri=" + mongoUri, "--spring.main.banner-mode=off")) {
             DeliveryRecord persisted = restarted.getBean(DeliveryStore.class)
                     .find(record.getJobId()).orElseThrow();
 
