@@ -51,6 +51,11 @@ All settings may be supplied as environment variables:
 
 Use a secured MongoDB URI and credentials in deployed environments. The local Docker example above is for development only.
 
+## Deployment
+
+The service is deployed on Render at [https://web3task-backend-assignment.onrender.com](https://web3task-backend-assignment.onrender.com).
+The API base URL is `https://web3task-backend-assignment.onrender.com/api/webhooks`.
+
 ## API
 
 Base path: `/api/webhooks`
