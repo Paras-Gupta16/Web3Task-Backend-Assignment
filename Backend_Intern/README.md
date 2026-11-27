@@ -1,100 +1,63 @@
-# Backend Intern Webhook Service 🚀
+# Webhook Delivery Service
 
-A Spring Boot webhook dispatch service that accepts delivery requests, sends JSON payloads asynchronously to destination URLs, tracks delivery status, retries transient failures, and applies a per-destination rate limit.
+A Spring Boot service that accepts webhook requests, returns a job ID immediately, delivers JSON payloads asynchronously, and stores delivery status and attempt history in MongoDB.
 
-## Features
+## Architecture
 
-- Dispatch webhooks asynchronously with an in-memory thread pool
-- Return a unique job ID immediately after a request is accepted
-- Track queued, retrying, success, and failed delivery states
-- Retry HTTP `429` and `5xx` responses up to three attempts
-- Retry network/resource access failures up to three attempts
-- Apply a token-bucket rate limit of 10 requests per second with a burst of 10 per destination
-- Enforce HTTP/HTTPS destination URL validation
-- Use 10-second REST connect and read timeouts
-- Record structured delivery logs for monitoring
+- `WebhookController` validates requests, persists a queued delivery, and submits it to the worker.
+- `WebhookWorker` sends HTTP POST requests using a bounded worker pool. Retries and rate-limit waits use a scheduler, so worker threads are not occupied during delays.
+- `DeliveryStore` persists delivery documents in MongoDB. Each document includes an ordered `DeliveryAttempt` history with start/completion timestamps, response code/body, error, and status.
+- `PerDestinationRateLimiter` maintains an independent token bucket per destination URL and removes idle buckets.
+- Destination checks reject non-HTTP(S), credential-bearing, local, private, link-local, and otherwise non-public destinations. DNS is checked again for each attempt, and HTTP redirects are disabled.
+- On startup, previously queued or in-progress jobs are marked failed because the in-memory work queue is not durable. Their delivery records and attempt history remain available.
 
-## 🛠 Technology Stack
+## Requirements
 
 - Java 17
-- Spring Boot 4.2.0
-- Spring Web MVC
-- Spring Async
-- Maven Wrapper
-- JUnit 5
+- MongoDB 6.0 or later
+- Maven (or the included Maven Wrapper)
 
-## Project Structure
+For local development, start MongoDB with Docker:
 
-```text
-src/
-├── main/
-│   ├── java/com/example/Backend_Intern/
-│   │   ├── BackendInternApplication.java
-│   │   ├── config/WebhookConfiguration.java
-│   │   ├── controller/WebhookController.java
-│   │   ├── model/
-│   │   └── service/
-│   └── resources/application.properties
-└── test/
-    └── java/com/example/Backend_Intern/
+```powershell
+docker run --rm --name webhook-mongo -p 27017:27017 -v webhook-mongo-data:/data/db mongo:7
 ```
+
+In another terminal, run the service from `Backend_Intern`:
+
+```powershell
+.\mvnw.cmd spring-boot:run
+```
+
+The default MongoDB connection is `mongodb://localhost:27017/webhook_delivery`; the service listens on port `8080`.
 
 ## Configuration
 
-The application reads these settings:
+All settings may be supplied as environment variables:
 
-| Setting | Environment variable | Default |
-|---|---|---|
-| HTTP server port | `PORT` | `8080` |
-| Spring application name | `spring.application.name` | `Backend_Intern` |
+| Environment variable | Default | Description |
+|---|---:|---|
+| `PORT` | `8080` | HTTP server port |
+| `MONGODB_URI` | `mongodb://localhost:27017/webhook_delivery` | MongoDB connection string and database |
+| `WEBHOOK_WORKER_CORE_POOL_SIZE` | `10` | Core delivery worker threads |
+| `WEBHOOK_WORKER_MAX_POOL_SIZE` | `50` | Maximum delivery worker threads |
+| `WEBHOOK_WORKER_QUEUE_CAPACITY` | `1000` | Bounded pending-work queue capacity |
+| `WEBHOOK_RATE_LIMIT_TOKENS_PER_SECOND` | `10` | Refill rate for each destination |
+| `WEBHOOK_RATE_LIMIT_BURST_CAPACITY` | `10` | Maximum burst for each destination |
+| `WEBHOOK_RATE_LIMIT_BUCKET_IDLE_MS` | `600000` | Idle time before a destination bucket expires |
+| `WEBHOOK_RATE_LIMIT_CLEANUP_INTERVAL_MS` | `60000` | Interval for removing expired buckets |
+| `WEBHOOK_HTTP_CONNECT_TIMEOUT_MS` | `10000` | Downstream connection timeout |
+| `WEBHOOK_HTTP_READ_TIMEOUT_MS` | `10000` | Downstream response timeout |
 
-Example:
-
-```powershell
-$env:PORT="8080"
-.\mvnw.cmd spring-boot:run
-```
-
-## ▶Running the Application
-
-### Windows
-
-```powershell
-.\mvnw.cmd spring-boot:run
-```
-
-### macOS/Linux
-
-```bash
-./mvnw spring-boot:run
-```
-
-The service starts at `http://localhost:8080` by default.
-
-### Docker
-
-The root-level `Dockerfile` uses Maven and Java 17 to build the application, then runs the packaged JAR in a Java 17 runtime image. Run these commands from the repository root (the directory containing `Dockerfile`):
-
-```bash
-docker build -t backend-intern .
-docker run --rm -p 8080:8080 backend-intern
-```
-
-The application listens on port `8080` by default. To use a different port, set `PORT` in the container and publish that same port:
-
-```bash
-docker run --rm -e PORT=9090 -p 9090:9090 backend-intern
-```
+Use a secured MongoDB URI and credentials in deployed environments. The local Docker example above is for development only.
 
 ## API
 
 Base path: `/api/webhooks`
 
-### Dispatch a webhook
+### Submit a delivery
 
 `POST /api/webhooks/dispatch`
-
-Content-Type: `application/json`
 
 ```json
 {
@@ -107,7 +70,7 @@ Content-Type: `application/json`
 }
 ```
 
-Success response (`202 Accepted`):
+Accepted response (`202 Accepted`):
 
 ```json
 {
@@ -116,73 +79,77 @@ Success response (`202 Accepted`):
 }
 ```
 
-Validation error (`400 Bad Request`):
+Invalid input or unsafe destination URLs return `400 Bad Request`. If the worker queue or scheduler cannot accept the job, the service persists a failed record and returns `503 Service Unavailable`.
 
-```json
-{
-  "error": "destinationUrl, eventId and payload are required"
-}
-```
-
-Invalid destination response (`400 Bad Request`):
-
-```json
-{
-  "error": "destinationUrl must be a valid HTTP or HTTPS URL"
-}
-```
-
-### Get delivery status
+### Get delivery status and attempts
 
 `GET /api/webhooks/{jobId}`
-
-Example:
 
 ```json
 {
   "jobId": "8e5e2b2c-8a38-4e40-bec5-2c9c6e3f2d23",
   "destinationUrl": "https://example.com/webhook",
   "eventId": "order.created",
+  "payload": {
+    "orderId": "12345",
+    "amount": 2499
+  },
   "status": "success",
   "attemptCount": 1,
   "responseCode": 200,
   "responseBody": "accepted",
   "error": null,
   "createdAt": "2026-11-27T13:30:00Z",
-  "updatedAt": "2026-11-27T13:30:01Z"
+  "updatedAt": "2026-11-27T13:30:01Z",
+  "attempts": [
+    {
+      "attemptNumber": 1,
+      "status": "success",
+      "startedAt": "2026-11-27T13:30:00Z",
+      "completedAt": "2026-11-27T13:30:01Z",
+      "responseCode": 200,
+      "responseBody": "accepted",
+      "errorMessage": null
+    }
+  ]
 }
 ```
 
-Unknown job response (`404 Not Found`):
+Returns `404 Not Found` when the job ID does not exist.
 
-```json
-{
-  "error": "Delivery job not found"
-}
+## Retry and rate-limit behavior
+
+- Three retries after the initial attempt (up to four attempts total).
+- Exponential delays of 2, 4, and 8 seconds.
+- Retries HTTP `429`, HTTP `5xx`, and downstream connection/read failures. Other HTTP errors are terminal.
+- A token bucket is maintained per destination URL, with a default rate of 10 requests/second and burst capacity of 10.
+- Rate-limit and retry delays are scheduled without sleeping on delivery worker threads.
+
+## Docker
+
+Build the image from the repository root (the directory containing `Dockerfile`):
+
+```powershell
+docker build -t webhook-delivery .
 ```
 
-## Delivery Lifecycle
+For a local app-and-database setup:
 
-1. The controller validates the request and creates a unique UUID job ID.
-2. The delivery record is stored with `queued` status.
-3. An async worker sends a JSON POST to the destination URL.
-4. The record is updated after every attempt.
-5. Successful deliveries end with `success`.
-6. Exhausted retries end with `failed`.
-7. A non-retryable error is recorded without additional retries.
+```powershell
+docker network create webhook-net
+docker run -d --name webhook-mongo --network webhook-net -v webhook-mongo-data:/data/db mongo:7
+docker run --rm --name webhook-api --network webhook-net -p 8080:8080 `
+  -e MONGODB_URI=mongodb://webhook-mongo:27017/webhook_delivery webhook-delivery
+```
 
-## Retry and Rate-Limit Behavior
+Configure `MONGODB_URI` with the deployed database's secured connection string in production.
 
-- Maximum attempts: 3
-- Retryable HTTP responses: `429` and all `5xx`
-- Retry delays: 2 seconds after attempt 1, 4 seconds after attempt 2
-- Rate limit: 10 tokens per second per destination URL
-- Burst capacity: 10 requests per destination
+## Tests
 
-## Testing
-
-Run all tests:
+Run the test suite from `Backend_Intern`:
 
 ```powershell
 .\mvnw.cmd test
 ```
+
+The tests cover HTTP success, `429`, `500`, timeout/retry exhaustion and backoff, per-destination concurrent rate limiting, fast acceptance with a slow downstream server, SSRF validation, and delivery/attempt persistence across an application restart.

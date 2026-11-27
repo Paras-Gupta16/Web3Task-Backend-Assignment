@@ -3,6 +3,7 @@ package com.example.Backend_Intern.controller;
 import com.example.Backend_Intern.model.DeliveryRecord;
 import com.example.Backend_Intern.model.WebhookDispatchRequest;
 import com.example.Backend_Intern.model.WebhookDispatchResponse;
+import com.example.Backend_Intern.service.DestinationUrlValidator;
 import com.example.Backend_Intern.service.DeliveryStore;
 import com.example.Backend_Intern.service.WebhookWorker;
 
@@ -15,7 +16,6 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
-import java.net.URI;
 import java.util.UUID;
 
 @RestController
@@ -23,10 +23,13 @@ import java.util.UUID;
 public class WebhookController {
     private final WebhookWorker worker;
     private final DeliveryStore deliveryStore;
+    private final DestinationUrlValidator destinationUrlValidator;
 
-    public WebhookController(WebhookWorker worker, DeliveryStore deliveryStore) {
+    public WebhookController(WebhookWorker worker, DeliveryStore deliveryStore,
+                             DestinationUrlValidator destinationUrlValidator) {
         this.worker = worker;
         this.deliveryStore = deliveryStore;
+        this.destinationUrlValidator = destinationUrlValidator;
     }
 
     @PostMapping("/dispatch")
@@ -42,22 +45,20 @@ public class WebhookController {
         }
 
         try {
-            URI uri = URI.create(request.destinationUrl());
-            if (!uri.isAbsolute()
-                    || (!"http".equalsIgnoreCase(uri.getScheme()) && !"https".equalsIgnoreCase(uri.getScheme()))
-                    || uri.getHost() == null) {
-                return ResponseEntity.badRequest().body(
-                        new ErrorResponse("destinationUrl must be a valid HTTP or HTTPS URL"));
-            }
+            destinationUrlValidator.validate(request.destinationUrl());
         } catch (IllegalArgumentException ex) {
             return ResponseEntity.badRequest().body(
-                    new ErrorResponse("destinationUrl must be a valid HTTP or HTTPS URL"));
+                    new ErrorResponse(ex.getMessage()));
         }
 
         String jobId = UUID.randomUUID().toString();
-        DeliveryRecord record = new DeliveryRecord(jobId, request.destinationUrl(), request.eventId());
+        DeliveryRecord record = new DeliveryRecord(jobId, request.destinationUrl(),
+                request.eventId(), request.payload());
         deliveryStore.save(record);
-        worker.deliver(record, request);
+        if (!worker.deliver(jobId, request)) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(new DispatchFailure(jobId, "Webhook delivery could not be queued"));
+        }
         return ResponseEntity.accepted().body(new WebhookDispatchResponse(jobId, "queued"));
     }
 
@@ -70,5 +71,8 @@ public class WebhookController {
     }
 
     private record ErrorResponse(String error) {
+    }
+
+    private record DispatchFailure(String jobId, String error) {
     }
 }
